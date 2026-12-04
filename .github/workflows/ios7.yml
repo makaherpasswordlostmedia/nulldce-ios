@@ -133,6 +133,28 @@ jobs:
           void ngen_CC_Call(shil_opcode* op, void* function) { }
           void ngen_CC_Finish(shil_opcode* op) { }
           EOF_NDC
+          cat > 'ios/libcxx_shim.cpp' <<'EOF_NDC'
+          /*
+          	The toolchain's libc++ headers are clang 19, but we link against the libc++.dylib of the iOS 9.3 SDK
+          	(what iOS 7 ships). Header-only code in the new headers (std::__throw_length_error and friends) calls
+          	std::__libcpp_verbose_abort, which the old dylib doesn't export -> provide it here.
+          */
+          #include <cstdio>
+          #include <cstdlib>
+          #include <cstdarg>
+
+          namespace std { inline namespace __1 {
+          __attribute__((noreturn, visibility("default")))
+          void __libcpp_verbose_abort(const char* format, ...) noexcept {
+          	va_list ap;
+          	va_start(ap, format);
+          	vfprintf(stderr, format, ap);
+          	va_end(ap);
+          	fflush(stderr);
+          	abort();
+          }
+          } }
+          EOF_NDC
           cat > 'ios/main.mm' <<'EOF_NDC'
           // nullDC-iOS7 host (armv7, iOS 7.0+, Objective-C++, manual retain/release NOT used: ARC is
           // available from iOS 5 so this file is compiled with -fobjc-arc).
@@ -689,9 +711,9 @@ jobs:
           # use the iOS 9.3 SDK's own libc++ headers (matches the libc++.dylib on iOS 7) and no modules.
           SDKINC = $(THEOS)/sdks/iPhoneOS9.3.sdk/usr/include/c++/v1
           NullDCiOS7_USE_MODULES = 0
-          NullDCiOS7_CXXFLAGS = -std=gnu++11 -stdlib=libc++ -fno-modules -fno-cxx-modules -Wno-register -fno-exceptions -fno-rtti
+          NullDCiOS7_CXXFLAGS = -std=gnu++11 -stdlib=libc++ -D_LIBCPP_DISABLE_EXTERN_TEMPLATE -fno-modules -fno-cxx-modules -Wno-register -fno-exceptions -fno-rtti
           NullDCiOS7_OBJCFLAGS   = -fobjc-arc
-          NullDCiOS7_OBJCCFLAGS  = -fobjc-arc -std=gnu++11 -stdlib=libc++ -fno-modules -fno-cxx-modules -Wno-register
+          NullDCiOS7_OBJCCFLAGS  = -fobjc-arc -std=gnu++11 -stdlib=libc++ -D_LIBCPP_DISABLE_EXTERN_TEMPLATE -fno-modules -fno-cxx-modules -Wno-register
           NullDCiOS7_FRAMEWORKS = UIKit Foundation CoreGraphics QuartzCore OpenGLES AudioToolbox AVFoundation
           NullDCiOS7_LDFLAGS    = -lz -stdlib=libc++
           NullDCiOS7_CODESIGN_FLAGS = -Sios/entitlements.plist
@@ -948,7 +970,7 @@ jobs:
               for ext in (".cpp", ".c"):
                   if os.path.exists(os.path.join(root, o + ext)):
                       files.append(o + ext); break
-          files += ["plugs/drkPvr/glesRend.cpp", "plugs/drkPvr/tex_decode.cpp", "ios/ios_os.cpp", "ios/ngen_stub.cpp", "ios/main.mm"]
+          files += ["plugs/drkPvr/glesRend.cpp", "plugs/drkPvr/tex_decode.cpp", "ios/ios_os.cpp", "ios/ngen_stub.cpp", "ios/libcxx_shim.cpp", "ios/main.mm"]
           wr("ios/sources.mk", "NDC_SOURCES = \\\n" + " \\\n".join("\t" + x for x in files) + "\n")
           print("sources:", len(files))
 
