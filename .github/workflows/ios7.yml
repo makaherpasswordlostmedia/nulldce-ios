@@ -994,6 +994,9 @@ jobs:
           THEOS: ${{ github.workspace }}/theos
         run: |
           set -euo pipefail
+          # clang 19 treats the C++17-removed 'register' keyword as a hard error; drop it from declarations
+          grep -rlE --include='*.cpp' --include='*.h' --include='*.hpp' --include='*.c' '(^|[(,;{])[[:space:]]*register[[:space:]]+[A-Za-z_]' . --exclude-dir=theos --exclude-dir=.theos \
+            | xargs -r perl -pi -e 's/(^|[(,;{])(\s*)register\s+(?=[A-Za-z_])/$1$2/'
           make package FINALPACKAGE=1 V=1 2>&1 | tee build.log
           APP="$(find .theos -type d -name NullDCiOS7.app | head -n1)"
           mkdir -p ipa/Payload packages
