@@ -684,14 +684,14 @@ jobs:
 
           NDC_DEFS = -D_IOS -DRELEASE -DNO_MMU_TRACE
           NullDCiOS7_CFLAGS   = $(NDC_DEFS) -I. -Iios -Iios/include -include ios/ios_compat.h \
-                                -O3 -fno-strict-aliasing -fno-exceptions -fno-rtti -mfpu=neon -fno-modules -stdlib=libc++ -nostdinc++ -isystem $(SDKINC) -w
+                                -O3 -fno-strict-aliasing -fno-exceptions -fno-rtti -mfpu=neon -fno-modules -w
           # Toolchain is clang 19 whose bundled libc++ lacks __config_site and forces clang modules:
           # use the iOS 9.3 SDK's own libc++ headers (matches the libc++.dylib on iOS 7) and no modules.
           SDKINC = $(THEOS)/sdks/iPhoneOS9.3.sdk/usr/include/c++/v1
           NullDCiOS7_USE_MODULES = 0
-          NullDCiOS7_CXXFLAGS = -std=gnu++11 -stdlib=libc++ -nostdinc++ -isystem $(SDKINC) -fno-modules -fno-cxx-modules -fno-exceptions -fno-rtti
+          NullDCiOS7_CXXFLAGS = -std=gnu++11 -stdlib=libc++ -fno-modules -fno-cxx-modules -Wno-register -fno-exceptions -fno-rtti
           NullDCiOS7_OBJCFLAGS   = -fobjc-arc
-          NullDCiOS7_OBJCCFLAGS  = -fobjc-arc -std=gnu++11 -stdlib=libc++ -nostdinc++ -isystem $(SDKINC) -fno-modules -fno-cxx-modules
+          NullDCiOS7_OBJCCFLAGS  = -fobjc-arc -std=gnu++11 -stdlib=libc++ -fno-modules -fno-cxx-modules -Wno-register
           NullDCiOS7_FRAMEWORKS = UIKit Foundation CoreGraphics QuartzCore OpenGLES AudioToolbox AVFoundation
           NullDCiOS7_LDFLAGS    = -lz -stdlib=libc++
           NullDCiOS7_CODESIGN_FLAGS = -Sios/entitlements.plist
@@ -973,13 +973,30 @@ jobs:
             if [ -f "$fw/module.map" ]; then mkdir -p "$fw/Modules"; mv "$fw/module.map" "$fw/Modules/module.modulemap"; fi
           done
           find "$SDK/usr/include" -name module.map | while read -r m; do mv "$m" "$(dirname "$m")/module.modulemap"; done
+          # The toolchain's libc++ (clang 19) lacks __config_site (the iOS 9.3 SDK has no libc++ headers),
+          # so provide one. Vendor availability annotations are off so the 7.0 deployment target compiles.
+          TCXX="$THEOS/toolchain/linux/iphone/include/c++/v1"
+          test -d "$TCXX" || { echo "toolchain libc++ headers missing: $TCXX"; exit 1; }
+          cat > "$TCXX/__config_site" <<'EOF_CS'
+          #ifndef _LIBCPP___CONFIG_SITE
+          #define _LIBCPP___CONFIG_SITE
+          #define _LIBCPP_ABI_VERSION 1
+          #define _LIBCPP_ABI_NAMESPACE __1
+          #define _LIBCPP_HAS_NO_VENDOR_AVAILABILITY_ANNOTATIONS 1
+          #define _LIBCPP_HAS_NO_STD_MODULES 1
+          #define _LIBCPP_HARDENING_MODE_DEFAULT _LIBCPP_HARDENING_MODE_NONE
+          #define _LIBCPP_PSTL_CPU_BACKEND_SERIAL 1
+          #endif
+          EOF_CS
           echo "THEOS=$THEOS" >> "$GITHUB_ENV"
       - name: Build
         env:
           THEOS: ${{ github.workspace }}/theos
         run: |
           set -euo pipefail
-          echo "SDK libc++ headers:"; ls "$THEOS/sdks/iPhoneOS9.3.sdk/usr/include/c++/v1" | head -5 || echo MISSING
+          # clang 19 treats the C++17-removed 'register' keyword as a hard error; drop it from declarations
+          grep -rlE --include='*.cpp' --include='*.h' --include='*.hpp' --include='*.c' '(^|[(,;{])[[:space:]]*register[[:space:]]+[A-Za-z_]' . --exclude-dir=theos --exclude-dir=.theos \
+            | xargs -r perl -pi -e 's/(^|[(,;{])(\s*)register\s+(?=[A-Za-z_])/$1$2/'
           make package FINALPACKAGE=1 V=1 2>&1 | tee build.log
           APP="$(find .theos -type d -name NullDCiOS7.app | head -n1)"
           mkdir -p ipa/Payload packages
