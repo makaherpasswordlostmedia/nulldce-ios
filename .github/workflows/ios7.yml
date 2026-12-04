@@ -994,6 +994,8 @@ jobs:
           THEOS: ${{ github.workspace }}/theos
         run: |
           set -euo pipefail
+          # os_base.h has no include guard and ends up included twice -> 'redefinition of default argument'
+          grep -q '#pragma once' os_base.h || sed -i '1i #pragma once' os_base.h
           # clang 19 treats the C++17-removed 'register' keyword as a hard error; drop it from declarations
           grep -rlE --include='*.cpp' --include='*.h' --include='*.hpp' --include='*.c' '(^|[(,;{])[[:space:]]*register[[:space:]]+[A-Za-z_]' . --exclude-dir=theos --exclude-dir=.theos \
             | xargs -r perl -pi -e 's/(^|[(,;{])(\s*)register\s+(?=[A-Za-z_])/$1$2/'
