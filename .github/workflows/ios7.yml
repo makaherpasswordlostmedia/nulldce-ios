@@ -155,6 +155,76 @@ jobs:
           }
           } }
           EOF_NDC
+          cat > 'plugs/ImgReader/ndc_isstream.h' <<'EOF_NDC'
+          // Minimal stand-in for std::istringstream (only what gdi.cpp / cue.cpp use).
+          // Reason: the clang 19 libc++ headers expect vtables/VTT for basic_istringstream/basic_stringbuf
+          // that the iOS 9.3 SDK's libc++.dylib (what iOS 7 ships) doesn't export -> link error.
+          #pragma once
+          #include <string>
+          #include <ctype.h>
+
+          struct ndc_skipws_t   {};
+          struct ndc_noskipws_t {};
+          static const ndc_skipws_t   ndc_skipws   = ndc_skipws_t();
+          static const ndc_noskipws_t ndc_noskipws = ndc_noskipws_t();
+
+          class ndc_isstream
+          {
+          	const char* p;
+          	bool skip;
+          	bool eofbit, failbit;
+
+          	void skip_ws()
+          	{
+          		while (*p && isspace((unsigned char)*p)) p++;
+          	}
+
+          public:
+          	explicit ndc_isstream(const char* s) : p(s), skip(true), eofbit(false), failbit(false) {}
+
+          	bool eof()  const { return eofbit; }
+          	bool fail() const { return failbit; }
+
+          	ndc_isstream& operator>>(const ndc_skipws_t&)   { skip = true;  return *this; }
+          	ndc_isstream& operator>>(const ndc_noskipws_t&) { skip = false; return *this; }
+
+          	// single char; left unchanged on failure (same as std::istream)
+          	ndc_isstream& operator>>(char& c)
+          	{
+          		if (skip) skip_ws();
+          		if (!*p) { eofbit = failbit = true; return *this; }
+          		c = *p++;
+          		return *this;
+          	}
+
+          	// whitespace-delimited token
+          	ndc_isstream& operator>>(std::string& s)
+          	{
+          		s.clear();
+          		skip_ws();
+          		if (!*p) { eofbit = failbit = true; return *this; }
+          		while (*p && !isspace((unsigned char)*p)) s += *p++;
+          		if (!*p) eofbit = true;
+          		return *this;
+          	}
+
+          	// decimal integer (u32 / s32 / int ...)
+          	template <typename T>
+          	ndc_isstream& operator>>(T& v)
+          	{
+          		skip_ws();
+          		if (!*p) { eofbit = failbit = true; return *this; }
+          		bool neg = false;
+          		if (*p == '-' || *p == '+') { neg = (*p == '-'); p++; }
+          		if (!isdigit((unsigned char)*p)) { failbit = true; return *this; }
+          		unsigned long long acc = 0;
+          		while (isdigit((unsigned char)*p)) { acc = acc * 10 + (unsigned)(*p - '0'); p++; }
+          		if (!*p) eofbit = true;
+          		v = (T)(neg ? (T)(0 - acc) : (T)acc);
+          		return *this;
+          	}
+          };
+          EOF_NDC
           cat > 'ios/main.mm' <<'EOF_NDC'
           // nullDC-iOS7 host (armv7, iOS 7.0+, Objective-C++, manual retain/release NOT used: ARC is
           // available from iOS 5 so this file is compiled with -fobjc-arc).
@@ -711,9 +781,9 @@ jobs:
           # use the iOS 9.3 SDK's own libc++ headers (matches the libc++.dylib on iOS 7) and no modules.
           SDKINC = $(THEOS)/sdks/iPhoneOS9.3.sdk/usr/include/c++/v1
           NullDCiOS7_USE_MODULES = 0
-          NullDCiOS7_CXXFLAGS = -std=gnu++11 -stdlib=libc++ -D_LIBCPP_DISABLE_EXTERN_TEMPLATE -fno-modules -fno-cxx-modules -Wno-register -fno-exceptions -fno-rtti
+          NullDCiOS7_CXXFLAGS = -std=gnu++11 -stdlib=libc++ -fno-modules -fno-cxx-modules -Wno-register -fno-exceptions -fno-rtti
           NullDCiOS7_OBJCFLAGS   = -fobjc-arc
-          NullDCiOS7_OBJCCFLAGS  = -fobjc-arc -std=gnu++11 -stdlib=libc++ -D_LIBCPP_DISABLE_EXTERN_TEMPLATE -fno-modules -fno-cxx-modules -Wno-register
+          NullDCiOS7_OBJCCFLAGS  = -fobjc-arc -std=gnu++11 -stdlib=libc++ -fno-modules -fno-cxx-modules -Wno-register
           NullDCiOS7_FRAMEWORKS = UIKit Foundation CoreGraphics QuartzCore OpenGLES AudioToolbox AVFoundation
           NullDCiOS7_LDFLAGS    = -lz -stdlib=libc++
           NullDCiOS7_CODESIGN_FLAGS = -Sios/entitlements.plist
@@ -1021,6 +1091,11 @@ jobs:
           # clang 19 treats the C++17-removed 'register' keyword as a hard error; drop it from declarations
           grep -rlE --include='*.cpp' --include='*.h' --include='*.hpp' --include='*.c' '(^|[(,;{])[[:space:]]*register[[:space:]]+[A-Za-z_]' . --exclude-dir=theos --exclude-dir=.theos \
             | xargs -r perl -pi -e 's/(^|[(,;{])(\s*)register\s+(?=[A-Za-z_])/$1$2/'
+          # new libc++ headers need istringstream vtables the iOS 7 libc++.dylib lacks -> use ndc_isstream.h
+          for f in plugs/ImgReader/gdi.cpp plugs/ImgReader/cue.cpp; do
+            sed -i 's/#include <sstream>/#include "ndc_isstream.h"/; s/istringstream /ndc_isstream /; s/std::noskipws/ndc_noskipws/; s/std::skipws/ndc_skipws/' "$f"
+          done
+          grep -q ndc_isstream plugs/ImgReader/gdi.cpp && grep -q ndc_isstream plugs/ImgReader/cue.cpp
           make package FINALPACKAGE=1 V=1 2>&1 | tee build.log
           APP="$(find .theos -type d -name NullDCiOS7.app | head -n1)"
           mkdir -p ipa/Payload packages
