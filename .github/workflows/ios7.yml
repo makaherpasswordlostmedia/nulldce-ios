@@ -973,6 +973,11 @@ jobs:
             if [ -f "$fw/module.map" ]; then mkdir -p "$fw/Modules"; mv "$fw/module.map" "$fw/Modules/module.modulemap"; fi
           done
           find "$SDK/usr/include" -name module.map | while read -r m; do mv "$m" "$(dirname "$m")/module.modulemap"; done
+          # The toolchain ships a clang-19 libc++ without __config_site; clang finds it via <install>/include/c++/v1
+          # even with -nostdinc++. Move it away so the driver falls back to the SDK's own libc++ headers.
+          TCINC="$THEOS/toolchain/linux/iphone/include/c++"
+          if [ -d "$TCINC" ]; then mv "$TCINC" "$TCINC.disabled"; fi
+          test -d "$SDK/usr/include/c++/v1" || { echo "iOS SDK has no libc++ headers"; exit 1; }
           echo "THEOS=$THEOS" >> "$GITHUB_ENV"
       - name: Build
         env:
