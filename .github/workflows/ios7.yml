@@ -1267,6 +1267,19 @@ jobs:
           sub("dc/dc.cpp", "\t\tif (!dc_reseted)\n\t\t{\n\t\t\tReset_DC(false);//hard reset kthx\n\t\t}",
               "\t\tif (!dc_reseted)\n\t\t{\n\t\t\tprintf(\"[init] reset...\\n\");\n\t\t\tReset_DC(false);//hard reset kthx\n\t\t\tprintf(\"[init] reset ok\\n\");\n\t\t}")
 
+          # ---- TA: null function-pointer calls (the BIOS sends vertices with no active polygon) ----
+          s = rd("plugs/drkPvr/ta.h")
+          old = "data=VerxexDataFP(data,data_end);"
+          assert s.count(old) == 2, s.count(old)
+          s = s.replace(old, "if (VerxexDataFP) data=VerxexDataFP(data,data_end); else data+=SZ32; /*ios: ignore stray vertex like HW*/")
+          wr("plugs/drkPvr/ta.h", s)
+          s = rd("plugs/drkPvr/ta.cpp")
+          assert s.count("\tverify(TaCmd!=0);\n") == 2
+          s = s.replace("void ta_vtx_data32(void* data)\n{\n\tverify(TaCmd!=0);", "void ta_vtx_data32(void* data)\n{\n\tif (!TaCmd) { printf(\"[ta] TaCmd==NULL in ta_vtx_data32 (no LIST_INIT yet), dropping\\n\"); return; }")
+          s = s.replace("void ta_vtx_data(u32* data, u32 size)\n{\n\tverify(TaCmd!=0);", "void ta_vtx_data(u32* data, u32 size)\n{\n\tif (!TaCmd) { printf(\"[ta] TaCmd==NULL in ta_vtx_data, dropping\\n\"); return; }")
+          assert "TaCmd==NULL in ta_vtx_data32" in s and "TaCmd==NULL in ta_vtx_data," in s
+          wr("plugs/drkPvr/ta.cpp", s)
+
           # ---- source list generated from psp/Makefile ----
           mk = rd("psp/Makefile")
           objs = re.findall(r"\.\./([\w/\.\-]+?)\.o\b", mk)
