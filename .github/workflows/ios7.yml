@@ -1280,6 +1280,11 @@ jobs:
           assert "TaCmd==NULL in ta_vtx_data32" in s and "TaCmd==NULL in ta_vtx_data," in s
           wr("plugs/drkPvr/ta.cpp", s)
 
+          # ---- SetupScene: program ids are sparse (0,16..32,48..) -> loop must not stop at the first hole ----
+          sub("plugs/drkPvr/glesRend.cpp",
+              "\tfor(u32 progid=0;uiProgramObject[progid]!=0;progid++)\n\t{\n\t\tglUseProgram(uiProgramObject[progid]);",
+              "\tfor(u32 progid=0;progid<512;progid++)\n\t{\n\t\tif (uiProgramObject[progid]==0) continue;\n\t\tglUseProgram(uiProgramObject[progid]);")
+
           # ---- source list generated from psp/Makefile ----
           mk = rd("psp/Makefile")
           objs = re.findall(r"\.\./([\w/\.\-]+?)\.o\b", mk)
