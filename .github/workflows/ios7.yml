@@ -31,10 +31,13 @@ jobs:
           void  ios_audio_write(short a, short b); /* one stereo frame, called ~44100x/s from the emu thread    */
           void  ios_input_poll(unsigned short* kcode, unsigned char* lt, unsigned char* rt);
           void  ios_alert(const char* text);
+          void  ios_log_frame(void);               /* host: counts presented frames (watchdog)                  */
 
           /* ---- implemented by ios/ios_os.cpp (core side) ---- */
           void  ios_set_disc(const char* path);    /* "" -> boot the Dreamcast BIOS without a disc */
           int   ios_emu_main(void);                /* blocking; runs EmuMain()                      */
+          void  ios_dump_state(int fd);            /* SH4 regs + last executed PCs/opcodes -> fd (crash-safe)   */
+          unsigned ios_get_pc(void);               /* current SH4 pc                                            */
 
           #ifdef __cplusplus
           }
@@ -55,6 +58,11 @@ jobs:
           /* PSP "uncached alias" of a variable -> just the variable (no ME coprocessor here) */
           #define PSP_UC(var) (var)
 
+          /* SH4 execution trace (filled by Sh4_int_Run, dumped on crash) */
+          extern unsigned ios_pc_trace[256];
+          extern unsigned short ios_op_trace[256];
+          extern volatile unsigned ios_pc_idx;
+
           static inline void  sceKernelDcacheWritebackInvalidateAll(void) { }
           static inline void* sceDmacMemcpy(void* d, const void* s, unsigned n) { return memcpy(d, s, n); }
           EOF_NDC
@@ -67,11 +75,49 @@ jobs:
           #include "stdclass.h"
           #include "ios/ios_host.h"
           #include <mach/mach_time.h>
+          #include <unistd.h>
+          #include <stdio.h>
 
           //normally defined by the dynarec driver (excluded in interpreter-only builds); read by SPG.cpp for the fps text
           u32 dynarecIdle = 2;
 
           static char g_disc[1024];
+
+          unsigned ios_pc_trace[256];
+          unsigned short ios_op_trace[256];
+          volatile unsigned ios_pc_idx = 0;
+
+          #include "dc/sh4/sh4_registers.h"
+
+          extern "C" unsigned ios_get_pc(void) { return next_pc; }
+
+          static void w_str(int fd, const char* s) { write(fd, s, strlen(s)); }
+          static void w_hex(int fd, const char* label, unsigned v)
+          {
+          	char b[64]; int n = snprintf(b, sizeof(b), "%s=%08x ", label, v); write(fd, b, n);
+          }
+
+          extern "C" void ios_dump_state(int fd)
+          {
+          	w_str(fd, "\n--- SH4 state ---\n");
+          	w_hex(fd, "pc", next_pc); w_hex(fd, "pr", pr); w_hex(fd, "sr", sr.GetFull());
+          	w_hex(fd, "gbr", gbr); w_hex(fd, "vbr", vbr); w_hex(fd, "fpul", fpul);
+          	w_str(fd, "\n");
+          	for (int i = 0; i < 16; i++)
+          	{
+          		char l[8]; snprintf(l, sizeof(l), "r%d", i); w_hex(fd, l, r[i]);
+          		if ((i & 3) == 3) w_str(fd, "\n");
+          	}
+          	w_str(fd, "--- last 48 SH4 instructions (oldest first: pc:opcode) ---\n");
+          	unsigned idx = ios_pc_idx;
+          	for (int i = 47; i >= 0; i--)
+          	{
+          		unsigned k = (idx - 1 - i) & 255;
+          		char b[40]; int n = snprintf(b, sizeof(b), "%08x:%04x%c", ios_pc_trace[k], ios_op_trace[k], (i % 6 == 0) ? '\n' : ' ');
+          		write(fd, b, n);
+          	}
+          	w_str(fd, "-----------------\n");
+          }
 
           extern int EmuMain(int argc, wchar* argv[]);
 
@@ -250,6 +296,13 @@ jobs:
           #include <sys/stat.h>
           #include <string.h>
           #include <stdint.h>
+          #include <stdio.h>
+          #include <signal.h>
+          #include <execinfo.h>
+          #include <fcntl.h>
+          #include <sys/ucontext.h>
+          #include <mach-o/dyld.h>
+          #include <sys/utsname.h>
           #include "ios/ios_host.h"
 
           // ---------------------------------------------------------------------------------------
@@ -259,6 +312,7 @@ jobs:
           static EAGLContext*      g_ctx     = nil;
           static GLuint            g_fbo = 0, g_crb = 0, g_drb = 0;
           static GLint             g_w = 0, g_h = 0;
+          static volatile uint32_t g_frames  = 0;
           static volatile bool     g_active  = true;       // app in foreground? (GL is forbidden in background)
           static AudioQueueRef     g_queue   = NULL;
 
@@ -287,11 +341,16 @@ jobs:
           	*rt = (p & K_RT) ? 255 : 0;
           }
 
+          void ios_log_frame(void) { g_frames++; }
+
           void ios_alert(const char* text)
           {
+          	printf("[alert] %s\n", text ? text : "");
           	NSString* s = [NSString stringWithUTF8String:text ? text : ""];
           	dispatch_async(dispatch_get_main_queue(), ^{
           		NSLog(@"[nullDC] %@", s);
+          		UIAlertView* a = [[UIAlertView alloc] initWithTitle:@"nullDC" message:s delegate:nil cancelButtonTitle:@"OK" otherButtonTitles:nil];
+          		[a show];
           	});
           }
 
@@ -368,14 +427,14 @@ jobs:
           	@autoreleasepool {
           		if (!g_layer) return 0;
           		g_ctx = [[EAGLContext alloc] initWithAPI:kEAGLRenderingAPIOpenGLES2];
-          		if (!g_ctx || ![EAGLContext setCurrentContext:g_ctx]) return 0;
+          		if (!g_ctx || ![EAGLContext setCurrentContext:g_ctx]) { printf("ios_gl_init: EAGLContext failed\n"); return 0; }
 
           		glGenFramebuffers(1, &g_fbo);
           		glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
 
           		glGenRenderbuffers(1, &g_crb);
           		glBindRenderbuffer(GL_RENDERBUFFER, g_crb);
-          		if (![g_ctx renderbufferStorage:GL_RENDERBUFFER fromDrawable:g_layer]) return 0;
+          		if (![g_ctx renderbufferStorage:GL_RENDERBUFFER fromDrawable:g_layer]) { printf("ios_gl_init: renderbufferStorage failed\n"); return 0; }
           		glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, g_crb);
           		glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_WIDTH,  &g_w);
           		glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_HEIGHT, &g_h);
@@ -385,12 +444,20 @@ jobs:
           		glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, g_w, g_h);
           		glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, g_drb);
 
-          		if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) return 0;
+          		if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) { printf("ios_gl_init: FBO incomplete\n"); return 0; }
+          		printf("ios_gl_init: drawable %dx%d  GL_VERSION=%s  RENDERER=%s\n", (int)g_w, (int)g_h, (const char*)glGetString(GL_VERSION), (const char*)glGetString(GL_RENDERER));
 
           		// 4:3 letterbox, centred
           		g_vh = g_h; g_vw = (g_h * 4) / 3;
           		if (g_vw > g_w) { g_vw = g_w; g_vh = (g_w * 3) / 4; }
           		g_vx = (g_w - g_vw) / 2; g_vy = (g_h - g_vh) / 2;
+          		// show a defined black frame right away instead of an uninitialised (white) layer
+          		glDisable(GL_SCISSOR_TEST);
+          		glViewport(0, 0, g_w, g_h);
+          		glClearColor(0.f, 0.f, 0.f, 1.f);
+          		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+          		[g_ctx presentRenderbuffer:GL_RENDERBUFFER];
+          		glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
           		glViewport(g_vx, g_vy, g_vw, g_vh);
           		return 1;
           	}
@@ -399,6 +466,9 @@ jobs:
           void ios_gl_present(void)
           {
           	@autoreleasepool {
+          		if (!g_ctx) return;
+          		g_frames++;
+          		if ([EAGLContext currentContext] != g_ctx) [EAGLContext setCurrentContext:g_ctx];
           		// iOS kills apps that touch GL in the background: finish and park the emu thread.
           		if (!g_active) { glFinish(); while (!g_active) usleep(20000); }
 
@@ -434,6 +504,7 @@ jobs:
           	if ((self = [super initWithFrame:f]))
           	{
           		self.opaque = YES;
+          		self.backgroundColor = [UIColor blackColor];
           		self.multipleTouchEnabled = NO;
           		self.userInteractionEnabled = NO;
           		self.contentScaleFactor = [UIScreen mainScreen].scale;
@@ -589,12 +660,99 @@ jobs:
           // ---------------------------------------------------------------------------------------
           // Game screen
           // ---------------------------------------------------------------------------------------
+          static int g_logfd = -1;
+          static void CrashHandler(int sig, siginfo_t* info, void* uctx)
+          {
+          	int fd = g_logfd >= 0 ? g_logfd : 2;
+          	char m[256]; int n;
+          	n = snprintf(m, sizeof(m), "\n\n*** CRASH: signal %d (%s) code %d fault_addr %p ***\n", sig,
+          		sig == SIGSEGV ? "SEGV" : sig == SIGBUS ? "BUS/unaligned" : sig == SIGILL ? "ILL" : sig == SIGTRAP ? "TRAP/verify()/die()" : sig == SIGABRT ? "ABRT" : "other",
+          		info ? info->si_code : 0, info ? info->si_addr : 0);
+          	write(fd, m, n);
+          #if defined(__arm__)
+          	if (uctx)
+          	{
+          		ucontext_t* uc = (ucontext_t*)uctx;
+          		_STRUCT_ARM_THREAD_STATE* ss = &uc->uc_mcontext->__ss;
+          		n = snprintf(m, sizeof(m), "ARM  pc=%08x lr=%08x sp=%08x cpsr=%08x\n", ss->__pc, ss->__lr, ss->__sp, ss->__cpsr);
+          		write(fd, m, n);
+          		for (int i = 0; i < 13; i++) { n = snprintf(m, sizeof(m), "r%d=%08x%c", i, ss->__r[i], (i % 4 == 3) ? '\n' : ' '); write(fd, m, n); }
+          		n = snprintf(m, sizeof(m), "\nASLR slide=0x%lx  (file offset = pc - slide; resolve with symbols.txt)\n", (long)_dyld_get_image_vmaddr_slide(0));
+          		write(fd, m, n);
+          	}
+          #endif
+          	write(fd, "--- native backtrace ---\n", 25);
+          	void* bt[48]; int c = backtrace(bt, 48);
+          	for (int i = 0; i < c; i++) { n = snprintf(m, sizeof(m), "#%d %p  (unslid %lx)\n", i, bt[i], (long)bt[i] - (long)_dyld_get_image_vmaddr_slide(0)); write(fd, m, n); }
+          	ios_dump_state(fd);
+          	fsync(fd);
+          	signal(sig, SIG_DFL);
+          	raise(sig);
+          }
+          static void ExcHandler(NSException* e)
+          {
+          	printf("\n*** UNCAUGHT OBJC EXCEPTION: %s: %s\n%s\n", e.name.UTF8String, e.reason.UTF8String, [[e callStackSymbols] description].UTF8String);
+          	fflush(stdout);
+          }
+          static void SetupLogAndCrash(void)
+          {
+          	static BOOL done = NO; if (done) return; done = YES;
+          	NSString* path = [DocumentsDir() stringByAppendingPathComponent:@"nulldc.log"];
+          	NSString* prev = [DocumentsDir() stringByAppendingPathComponent:@"nulldc.prev.log"];
+          	[[NSFileManager defaultManager] removeItemAtPath:prev error:nil];
+          	[[NSFileManager defaultManager] moveItemAtPath:path toPath:prev error:nil];
+          	freopen(path.fileSystemRepresentation, "w", stdout);
+          	freopen(path.fileSystemRepresentation, "a", stderr);
+          	setvbuf(stdout, NULL, _IOLBF, 0);
+          	setvbuf(stderr, NULL, _IONBF, 0);
+          	g_logfd = open(path.fileSystemRepresentation, O_WRONLY | O_APPEND);
+          	NSSetUncaughtExceptionHandler(&ExcHandler);
+          	struct sigaction sa; memset(&sa, 0, sizeof(sa));
+          	sa.sa_sigaction = CrashHandler; sa.sa_flags = SA_SIGINFO;
+          	sigemptyset(&sa.sa_mask);
+          	int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGABRT, SIGFPE };
+          	for (unsigned i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) sigaction(sigs[i], &sa, NULL);
+
+          	// environment header
+          	struct utsname u; uname(&u);
+          	NSFileManager* fm = [NSFileManager defaultManager];
+          	NSString* d = DocumentsDir();
+          	printf("==== nullDC iOS log ====\ndevice=%s iOS=%s arch=%s\nslide=0x%lx\ncwd=%s\n", u.machine, [UIDevice currentDevice].systemVersion.UTF8String, u.version, (long)_dyld_get_image_vmaddr_slide(0), [d UTF8String]);
+          	NSArray* files = @[ @"data/dc_boot.bin", @"data/dc_flash.bin", @"data/dc_flash_wb.bin", @"nullDC.cfg" ];
+          	for (NSString* f in files)
+          	{
+          		NSDictionary* a = [fm attributesOfItemAtPath:[d stringByAppendingPathComponent:f] error:nil];
+          		printf("file %-22s %s (%llu bytes)\n", f.UTF8String, a ? "present" : "MISSING", a ? [a fileSize] : 0ull);
+          	}
+          	printf("(expected: dc_boot.bin 2097152, dc_flash.bin 131072)\n=========================\n");
+          }
+
+          // watchdog: logs frame count + SH4 pc every 2 s so hangs / white screens are visible in the log
+          static void StartWatchdog(void)
+          {
+          	static int ticks = 0;
+          	dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(0, 0));
+          	dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), 2 * NSEC_PER_SEC, 0);
+          	dispatch_source_set_event_handler(t, ^{
+          		static uint32_t lastFrames = 0; static unsigned lastPc = 0;
+          		unsigned pc = ios_get_pc();
+          		printf("[watchdog t=%ds] frames=%u pc=%08x%s%s\n", (++ticks) * 2, (unsigned)g_frames, pc,
+          			g_frames == 0 ? "  <-- NO FRAME PRESENTED YET (white screen)" : "",
+          			(pc == lastPc && g_frames == lastFrames) ? "  <-- pc+frames unchanged (hang?)" : "");
+          		lastFrames = g_frames; lastPc = pc;
+          		if (ticks == 15) { ios_dump_state(g_logfd >= 0 ? g_logfd : 1); }
+          	});
+          	dispatch_resume(t);
+          	static dispatch_source_t keep; keep = t;
+          }
+
           @interface NDCGameVC : UIViewController
           - (instancetype)initWithDisc:(NSString*)disc;
           @end
           @implementation NDCGameVC
           {
           	NSString* _disc;
+          	BOOL _started;
           }
           - (instancetype)initWithDisc:(NSString*)disc
           {
@@ -621,9 +779,8 @@ jobs:
           - (void)viewDidAppear:(BOOL)animated
           {
           	[super viewDidAppear:animated];
-          	static BOOL started = NO;
-          	if (started) return;
-          	started = YES;
+          	if (_started) return;
+          	_started = YES;
           	ios_set_disc(_disc ? _disc.UTF8String : "");
           	NSThread* t = [[NSThread alloc] initWithTarget:self selector:@selector(emuMain) object:nil];
           	t.stackSize = 16 * 1024 * 1024;               // interpreter + recursive decoder need headroom
@@ -632,8 +789,16 @@ jobs:
           }
           - (void)emuMain
           {
-          	@autoreleasepool { chdir(DocumentsDir().fileSystemRepresentation); }   // core uses ./data, ./nullDC.cfg
-          	ios_emu_main();
+          	@autoreleasepool { chdir(DocumentsDir().fileSystemRepresentation); SetupLogAndCrash(); }   // core uses ./data, ./nullDC.cfg
+          	dispatch_async(dispatch_get_main_queue(), ^{ StartWatchdog(); });
+          	int rv = ios_emu_main();
+          	printf("emu exited, rv=%d\n", rv);
+          	dispatch_async(dispatch_get_main_queue(), ^{
+          		UIAlertView* a = [[UIAlertView alloc] initWithTitle:@"nullDC stopped"
+          			message:[NSString stringWithFormat:@"Emulator exited (code %d). See Documents/nulldc.log. Restart the app to try again.", rv]
+          			delegate:nil cancelButtonTitle:@"OK" otherButtonTitles:nil];
+          		[a show];
+          	});
           }
           @end
 
@@ -653,6 +818,58 @@ jobs:
           		if ([@[ @"gdi", @"cdi", @"chd", @"cue", @"mds", @"nrg" ] containsObject:e]) [out addObject:p];
           	}
           }
+
+          static NSString* ReadTail(NSString* p, NSUInteger maxb)
+          {
+          	NSData* d = [NSData dataWithContentsOfFile:p];
+          	if (!d) return @"(no file)\n";
+          	if (d.length > maxb) d = [d subdataWithRange:NSMakeRange(d.length - maxb, maxb)];
+          	NSString* t = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+          	if (!t) t = [[NSString alloc] initWithData:d encoding:NSISOLatin1StringEncoding];
+          	return t ? t : @"(unreadable)\n";
+          }
+
+          @interface NDCLogVC : UIViewController
+          @end
+          @implementation NDCLogVC
+          {
+          	UITextView* _tv;
+          	NSString* _text;
+          }
+          - (NSString*)buildText
+          {
+          	NSString* d = DocumentsDir();
+          	return [NSString stringWithFormat:@"Documents: %@\n\n===== PREVIOUS RUN (nulldc.prev.log) =====\n%@\n\n===== CURRENT RUN (nulldc.log) =====\n%@\n",
+          		d, ReadTail([d stringByAppendingPathComponent:@"nulldc.prev.log"], 60000), ReadTail([d stringByAppendingPathComponent:@"nulldc.log"], 60000)];
+          }
+          - (void)viewDidLoad
+          {
+          	[super viewDidLoad];
+          	self.title = @"Log";
+          	self.view.backgroundColor = [UIColor whiteColor];
+          	_text = [self buildText];
+          	_tv = [[UITextView alloc] initWithFrame:self.view.bounds];
+          	_tv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+          	_tv.editable = NO;
+          	_tv.font = [UIFont fontWithName:@"Courier" size:9];
+          	_tv.text = _text;
+          	[self.view addSubview:_tv];
+          	self.navigationItem.rightBarButtonItems = @[
+          		[[UIBarButtonItem alloc] initWithTitle:@"Share" style:UIBarButtonItemStyleBordered target:self action:@selector(share)],
+          		[[UIBarButtonItem alloc] initWithTitle:@"Copy" style:UIBarButtonItemStyleBordered target:self action:@selector(copyAll)] ];
+          }
+          - (void)viewDidAppear:(BOOL)a
+          {
+          	[super viewDidAppear:a];
+          	if (_tv.text.length) [_tv scrollRangeToVisible:NSMakeRange(_tv.text.length - 1, 1)];
+          }
+          - (void)copyAll { [UIPasteboard generalPasteboard].string = _text; }
+          - (void)share
+          {
+          	UIActivityViewController* v = [[UIActivityViewController alloc] initWithActivityItems:@[ _text ] applicationActivities:nil];
+          	[self presentViewController:v animated:YES completion:nil];
+          }
+          @end
 
           @interface NDCPickerVC : UITableViewController
           @end
@@ -682,23 +899,30 @@ jobs:
           }
           - (NSUInteger)supportedInterfaceOrientations { return UIInterfaceOrientationMaskAll; }
           - (NSInteger)numberOfSectionsInTableView:(UITableView*)t { return 1; }
-          - (NSInteger)tableView:(UITableView*)t numberOfRowsInSection:(NSInteger)s { return 1 + (NSInteger)_discs.count; }
+          - (NSInteger)tableView:(UITableView*)t numberOfRowsInSection:(NSInteger)s { return 2 + (NSInteger)_discs.count; }
           - (NSString*)tableView:(UITableView*)t titleForFooterInSection:(NSInteger)s
           {
-          	return _haveBios ? @"Put discs in Documents/discs via iTunes file sharing."
-          	                 : @"Missing Documents/data/dc_boot.bin and dc_flash.bin (copy them via iTunes file sharing).";
+          	return [NSString stringWithFormat:@"%@\nDocuments: %@", _haveBios ? @"BIOS files found." : @"Missing data/dc_boot.bin and data/dc_flash.bin in Documents.", DocumentsDir()];
           }
           - (UITableViewCell*)tableView:(UITableView*)t cellForRowAtIndexPath:(NSIndexPath*)ip
           {
           	UITableViewCell* c = [t dequeueReusableCellWithIdentifier:@"c"];
           	if (!c) c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"c"];
-          	c.textLabel.text = ip.row == 0 ? @"Boot Dreamcast BIOS (no disc)" : [_discs[ip.row - 1] lastPathComponent];
+          	if (ip.row == (NSInteger)_discs.count + 1) c.textLabel.text = @"View log (debug)";
+          	else c.textLabel.text = ip.row == 0 ? @"Boot Dreamcast BIOS (no disc)" : [_discs[ip.row - 1] lastPathComponent];
           	c.textLabel.font = [UIFont systemFontOfSize:15];
           	return c;
           }
           - (void)tableView:(UITableView*)t didSelectRowAtIndexPath:(NSIndexPath*)ip
           {
+          	if (ip.row == (NSInteger)_discs.count + 1)
+          	{
+          		[t deselectRowAtIndexPath:ip animated:YES];
+          		[self.navigationController pushViewController:[[NDCLogVC alloc] init] animated:YES];
+          		return;
+          	}
           	if (!_haveBios) { [t deselectRowAtIndexPath:ip animated:YES]; return; }
+          	printf("[ui] boot requested: %s\n", ip.row == 0 ? "BIOS" : [_discs[ip.row - 1] UTF8String]);
           	NSString* disc = ip.row == 0 ? nil : _discs[ip.row - 1];
           	NDCGameVC* g = [[NDCGameVC alloc] initWithDisc:disc];
           	[self presentViewController:g animated:NO completion:nil];
@@ -714,6 +938,8 @@ jobs:
           @implementation NDCAppDelegate
           - (BOOL)application:(UIApplication*)a didFinishLaunchingWithOptions:(NSDictionary*)o
           {
+          	SetupLogAndCrash();
+          	printf("[app] launched\n");
           	self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
           	self.window.rootViewController = [[UINavigationController alloc] initWithRootViewController:[[NDCPickerVC alloc] initWithStyle:UITableViewStyleGrouped]];
           	[self.window makeKeyAndVisible];
@@ -1031,6 +1257,16 @@ jobs:
           """ + s[j:]
           wr("dc/sh4/sh4_registers.cpp", s)
 
+          # ---- SH4 trace ring in interpreter loop + start marker -------------------
+          sub("dc/sh4/sh4_interpreter.cpp", "\t\t\tu32 op=ReadMem16(next_pc);\t\t\n\t\t\tnext_pc+=2;\n\n\t\t\tOpPtr[op](op);",
+              "\t\t\tu32 op=ReadMem16(next_pc);\t\t\n\t\t\t{ unsigned _i=ios_pc_idx++ & 255; ios_pc_trace[_i]=next_pc; ios_op_trace[_i]=(unsigned short)op; }\n\t\t\tnext_pc+=2;\n\n\t\t\tOpPtr[op](op);")
+          sub("dc/sh4/sh4_interpreter.cpp", "\tsh4_int_bCpuRun=true;\n\n\ts32 l=SH4_TIMESLICE;", "\tsh4_int_bCpuRun=true;\n\tprintf(\"[sh4] interpreter loop start, pc=%08x\\n\", next_pc);\n\n\ts32 l=SH4_TIMESLICE;")
+          # stage markers in dc.cpp
+          sub("dc/dc.cpp", "\tsh4_cpu.Init();\n\n\n\tmem_Init();\n\tpvr_Init();\n\tsh4rom_init();",
+              "\tprintf(\"[init] plugins ok\\n\");\n\tsh4_cpu.Init();\n\tprintf(\"[init] cpu ok\\n\");\n\n\tmem_Init();\n\tprintf(\"[init] mem ok\\n\");\n\tpvr_Init();\n\tprintf(\"[init] pvr ok\\n\");\n\tsh4rom_init();\n\tprintf(\"[init] rom ok\\n\");")
+          sub("dc/dc.cpp", "\t\tif (!dc_reseted)\n\t\t{\n\t\t\tReset_DC(false);//hard reset kthx\n\t\t}",
+              "\t\tif (!dc_reseted)\n\t\t{\n\t\t\tprintf(\"[init] reset...\\n\");\n\t\t\tReset_DC(false);//hard reset kthx\n\t\t\tprintf(\"[init] reset ok\\n\");\n\t\t}")
+
           # ---- source list generated from psp/Makefile ----
           mk = rd("psp/Makefile")
           objs = re.findall(r"\.\./([\w/\.\-]+?)\.o\b", mk)
@@ -1102,11 +1338,24 @@ jobs:
           cp -a "$APP" ipa/Payload/
           (cd ipa && zip -rq ../packages/NullDCiOS7.ipa Payload)
           ls -la packages
+          mkdir -p symbols
+          BIN="$(find .theos -type f -name NullDCiOS7 -path '*obj*' ! -path '*.app/*' | head -n1)"
+          [ -z "$BIN" ] && BIN="$(find .theos -type f -name NullDCiOS7 | head -n1)"
+          echo "binary: $BIN"
+          cp "$BIN" symbols/NullDCiOS7.unstripped 2>/dev/null || true
+          NM="$(ls "$THEOS"/toolchain/linux/iphone/bin/*nm 2>/dev/null | head -n1)"
+          [ -n "$NM" ] && "$NM" -n "$BIN" > symbols/symbols.txt 2>/dev/null || true
+          ls -la symbols
       - uses: actions/upload-artifact@v4
         with:
           name: nulldc-ios7-armv7
           path: packages/*
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: symbols
+          path: symbols/*
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         if: always()
         with:
