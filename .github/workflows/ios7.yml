@@ -1268,11 +1268,10 @@ jobs:
           # ---- SH4 trace ring in interpreter loop + start marker -------------------
           sub("dc/sh4/sh4_interpreter.cpp", "\t\t\tu32 op=ReadMem16(next_pc);\t\t\n\t\t\tnext_pc+=2;\n\n\t\t\tOpPtr[op](op);",
               "\t\t\tu32 op=ReadMem16(next_pc);\t\t\n#ifdef IOS_SH4_TRACE\n\t\t\t{ unsigned _i=ios_pc_idx++ & 255; ios_pc_trace[_i]=next_pc; ios_op_trace[_i]=(unsigned short)op; }\n#endif\n\t\t\tnext_pc+=2;\n\n\t\t\tOpPtr[op](op);")
-          # speed hack: emulated cycles charged per SH4 instruction (stock 4). The log showed ~77 frames in 34 s
-          # (~4% of real speed) so the BIOS never got past its white boot screen; a higher ratio makes guest
-          # time (vblank, timers, BIOS timeouts) advance with far fewer interpreted instructions.
+          # emulated cycles charged per SH4 instruction (stock 4). 16 ran at ~220% speed but starved the BIOS
+          # (frames stuck at 79 forever), so the default is the stock 4. Try 5-6 only if [speed] in the log stays well under 100%.
           _si = rd("dc/sh4/sh4_interpreter.cpp")
-          _si, _n = re.subn(r"#define CPU_RATIO[^\n]*", "#ifndef NDC_CPU_RATIO\n#define NDC_CPU_RATIO 16\n#endif\n#define CPU_RATIO (NDC_CPU_RATIO)", _si, count=1)
+          _si, _n = re.subn(r"#define CPU_RATIO[^\n]*", "#ifndef NDC_CPU_RATIO\n#define NDC_CPU_RATIO 4\n#endif\n#define CPU_RATIO (NDC_CPU_RATIO)", _si, count=1)
           assert _n == 1
           wr("dc/sh4/sh4_interpreter.cpp", _si)
           sub("dc/sh4/sh4_interpreter.cpp", "\tsh4_int_bCpuRun=true;\n\n\ts32 l=SH4_TIMESLICE;", "\tsh4_int_bCpuRun=true;\n\tprintf(\"[sh4] interpreter loop start, pc=%08x\\n\", next_pc);\n\n\ts32 l=SH4_TIMESLICE;")
