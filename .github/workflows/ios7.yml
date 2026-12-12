@@ -38,6 +38,7 @@ jobs:
           int   ios_emu_main(void);                /* blocking; runs EmuMain()                      */
           void  ios_dump_state(int fd);            /* SH4 regs + last executed PCs/opcodes -> fd (crash-safe)   */
           unsigned ios_get_pc(void);               /* current SH4 pc                                            */
+          unsigned long long ios_get_cycles(void); /* guest SH4 cycles executed so far (200 MHz clock)          */
 
           #ifdef __cplusplus
           }
@@ -90,6 +91,8 @@ jobs:
           #include "dc/sh4/sh4_registers.h"
 
           extern "C" unsigned ios_get_pc(void) { return next_pc; }
+          #include "dc/sh4/sh4_sched.h"
+          extern "C" unsigned long long ios_get_cycles(void) { return (unsigned long long)sh4_sched_now64(); }
 
           static void w_str(int fd, const char* s) { write(fd, s, strlen(s)); }
           static void w_hex(int fd, const char* label, unsigned v)
@@ -663,6 +666,7 @@ jobs:
           static int g_logfd = -1;
           static void CrashHandler(int sig, siginfo_t* info, void* uctx)
           {
+          	fflush(stdout);
           	int fd = g_logfd >= 0 ? g_logfd : 2;
           	char m[256]; int n;
           	n = snprintf(m, sizeof(m), "\n\n*** CRASH: signal %d (%s) code %d fault_addr %p ***\n", sig,
@@ -703,7 +707,7 @@ jobs:
           	[[NSFileManager defaultManager] moveItemAtPath:path toPath:prev error:nil];
           	freopen(path.fileSystemRepresentation, "w", stdout);
           	freopen(path.fileSystemRepresentation, "a", stderr);
-          	setvbuf(stdout, NULL, _IOLBF, 0);
+          	setvbuf(stdout, NULL, _IOFBF, 1 << 16);   // full buffering: the core printf()s a lot, a write() per line is slow; flushed by the watchdog + crash handler
           	setvbuf(stderr, NULL, _IONBF, 0);
           	g_logfd = open(path.fileSystemRepresentation, O_WRONLY | O_APPEND);
           	NSSetUncaughtExceptionHandler(&ExcHandler);
@@ -736,10 +740,14 @@ jobs:
           	dispatch_source_set_event_handler(t, ^{
           		static uint32_t lastFrames = 0; static unsigned lastPc = 0;
           		unsigned pc = ios_get_pc();
+          		static unsigned long long lastCyc = 0; unsigned long long cyc = ios_get_cycles();
+          		printf("[speed] %d%% of real time (guest %.2f s, +%.0f Mcycles in 2 s)\n", (int)((cyc - lastCyc) * 100 / 400000000ull), cyc / 200000000.0, (cyc - lastCyc) / 1e6);
+          		lastCyc = cyc;
           		printf("[watchdog t=%ds] frames=%u pc=%08x%s%s\n", (++ticks) * 2, (unsigned)g_frames, pc,
           			g_frames == 0 ? "  <-- NO FRAME PRESENTED YET (white screen)" : "",
           			(pc == lastPc && g_frames == lastFrames) ? "  <-- pc+frames unchanged (hang?)" : "");
           		lastFrames = g_frames; lastPc = pc;
+          		fflush(stdout);
           		if (ticks == 15) { ios_dump_state(g_logfd >= 0 ? g_logfd : 1); }
           	});
           	dispatch_resume(t);
@@ -1002,7 +1010,7 @@ jobs:
 
           NDC_DEFS = -D_IOS -DRELEASE -DNO_MMU_TRACE
           NullDCiOS7_CFLAGS   = $(NDC_DEFS) -I. -Iios -Iios/include -include ios/ios_compat.h \
-                                -O3 -fno-strict-aliasing -fno-exceptions -fno-rtti -mfpu=neon -fno-modules -w
+                                -O3 -marm -mtune=cortex-a9 -fomit-frame-pointer -fno-stack-protector -ffunction-sections -fno-strict-aliasing -fno-exceptions -fno-rtti -mfpu=neon -fno-modules -w
           # Toolchain is clang 19 whose bundled libc++ lacks __config_site and forces clang modules:
           # use the iOS 9.3 SDK's own libc++ headers (matches the libc++.dylib on iOS 7) and no modules.
           SDKINC = $(THEOS)/sdks/iPhoneOS9.3.sdk/usr/include/c++/v1
@@ -1259,7 +1267,14 @@ jobs:
 
           # ---- SH4 trace ring in interpreter loop + start marker -------------------
           sub("dc/sh4/sh4_interpreter.cpp", "\t\t\tu32 op=ReadMem16(next_pc);\t\t\n\t\t\tnext_pc+=2;\n\n\t\t\tOpPtr[op](op);",
-              "\t\t\tu32 op=ReadMem16(next_pc);\t\t\n\t\t\t{ unsigned _i=ios_pc_idx++ & 255; ios_pc_trace[_i]=next_pc; ios_op_trace[_i]=(unsigned short)op; }\n\t\t\tnext_pc+=2;\n\n\t\t\tOpPtr[op](op);")
+              "\t\t\tu32 op=ReadMem16(next_pc);\t\t\n#ifdef IOS_SH4_TRACE\n\t\t\t{ unsigned _i=ios_pc_idx++ & 255; ios_pc_trace[_i]=next_pc; ios_op_trace[_i]=(unsigned short)op; }\n#endif\n\t\t\tnext_pc+=2;\n\n\t\t\tOpPtr[op](op);")
+          # speed hack: emulated cycles charged per SH4 instruction (stock 4). The log showed ~77 frames in 34 s
+          # (~4% of real speed) so the BIOS never got past its white boot screen; a higher ratio makes guest
+          # time (vblank, timers, BIOS timeouts) advance with far fewer interpreted instructions.
+          _si = rd("dc/sh4/sh4_interpreter.cpp")
+          _si, _n = re.subn(r"#define CPU_RATIO[^\n]*", "#ifndef NDC_CPU_RATIO\n#define NDC_CPU_RATIO 16\n#endif\n#define CPU_RATIO (NDC_CPU_RATIO)", _si, count=1)
+          assert _n == 1
+          wr("dc/sh4/sh4_interpreter.cpp", _si)
           sub("dc/sh4/sh4_interpreter.cpp", "\tsh4_int_bCpuRun=true;\n\n\ts32 l=SH4_TIMESLICE;", "\tsh4_int_bCpuRun=true;\n\tprintf(\"[sh4] interpreter loop start, pc=%08x\\n\", next_pc);\n\n\ts32 l=SH4_TIMESLICE;")
           # stage markers in dc.cpp
           sub("dc/dc.cpp", "\tsh4_cpu.Init();\n\n\n\tmem_Init();\n\tpvr_Init();\n\tsh4rom_init();",
